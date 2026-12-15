@@ -1,0 +1,35 @@
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments and packaging
+venv/
+.venv/
+env/
+build/
+dist/
+*.egg-info/
+
+# Runtime logs and temporary files (keep logs/.gitkeep and data/doctor_profiles.json tracked)
+logs/*.jsonl
+!logs/.gitkeep
+*.tmp
+*.temp
+*.bak
+*.swp
+*~
+
+# IDE and editor metadata
+.idea/
+.vscode/
+*.sublime-workspace
+*.sublime-project
+
+# OS generated files
+.DS_Store
+Thumbs.db
+desktop.ini
