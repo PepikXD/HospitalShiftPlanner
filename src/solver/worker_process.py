@@ -15,7 +15,7 @@ WORKER_STATE_FINISHED = 3
 WORKER_STATE_STOPPED = 4
 
 MAX_STORED_RESULTS = 200
-BATCH_FLUSH_SIZE = 512
+BATCH_FLUSH_SIZE = 4096
 
 
 def run_worker_loop(
@@ -65,8 +65,9 @@ def run_worker_loop(
     local_explored_base = 0
     local_found_total_holder = [0]
     local_batch_holder = [0]
-    storage_full_holder = [False]
+    storage_full_holder = [not is_limit_mode and max_to_store <= 0]
     current_task_holder = [-1]
+    worker_memo = {}
 
     def flush_found_batch():
         """Bezpečně přičte dávkově napočítané výsledky do sdíleného čítače."""
@@ -144,6 +145,20 @@ def run_worker_loop(
                     return wait_if_paused()
                 return True
 
+            def on_batch_found(batch_cnt):
+                """Započítá dávku nalezených rozpisů z memoizace nebo posledního slotu."""
+                local_found_total_holder[0] += batch_cnt
+                local_batch_holder[0] += batch_cnt
+                if local_batch_holder[0] >= BATCH_FLUSH_SIZE:
+                    flush_found_batch()
+                    if stop_event.is_set():
+                        return False
+                return True
+
+            def is_counting_only():
+                """Vrací True, jakmile je v režimu UNLIMITED/TIMEOUT naplněn limit vzorků."""
+                return (not is_limit_mode) and storage_full_holder[0]
+
             def on_solution(state):
                 """Započítá nalezený rozpis; ukládá a loguje pouze omezený počet vzorků."""
                 if not is_limit_mode and storage_full_holder[0]:
@@ -151,7 +166,13 @@ def run_worker_loop(
                     local_batch_holder[0] += 1
                     if local_batch_holder[0] >= BATCH_FLUSH_SIZE:
                         flush_found_batch()
-                    return not stop_event.is_set()
+                        if stop_event.is_set():
+                            return False
+                    return True
+
+                should_store = False
+                global_found = 0
+                limit_reached = False
 
                 with counter_lock:
                     if is_limit_mode and shared_found_count.value >= solution_limit:
@@ -163,36 +184,38 @@ def run_worker_loop(
                     local_found_total_holder[0] += 1
                     worker_found[worker_id] = local_found_total_holder[0]
 
-                    should_store = False
                     if stored_counter.value < max_to_store:
                         stored_counter.value += 1
                         should_store = True
+                        if not is_limit_mode and stored_counter.value >= max_to_store:
+                            storage_full_holder[0] = True
                     elif not is_limit_mode:
                         storage_full_holder[0] = True
 
-                    if should_store:
-                        result = validator.build_schedule_result(
-                            state.slot_assignments,
-                            state.pref_score,
-                        )
-                        result_queue.put(result.to_dict())
-                        ActivityLogger.write_event(
-                            log_path,
-                            log_lock,
-                            "SOLUTION_FOUND",
-                            actor_name,
-                            {
-                                "task_id": task_id,
-                                "global_found": global_found,
-                                "preference_score": state.pref_score,
-                            },
-                        )
-
                     if is_limit_mode and global_found >= solution_limit:
                         stop_event.set()
-                        return False
+                        limit_reached = True
 
-                return True
+                if should_store:
+                    result = validator.build_schedule_result(
+                        state.slot_assignments,
+                        state.pref_score,
+                    )
+                    result_queue.put(result.to_dict())
+                    ActivityLogger.write_event(
+                        log_path,
+                        log_lock,
+                        "SOLUTION_FOUND",
+                        actor_name,
+                        {
+                            "task_id": task_id,
+                            "global_found": global_found,
+                            "preference_score": state.pref_score,
+                        },
+                        sync=False,
+                    )
+
+                return not limit_reached
 
             task_explored = 0
             try:
@@ -200,7 +223,10 @@ def run_worker_loop(
                     prefix_slots,
                     next_slot,
                     on_solution,
-                    on_node_visited,
+                    on_node_visited=on_node_visited,
+                    on_batch_found=on_batch_found,
+                    is_counting_only=is_counting_only,
+                    memo=worker_memo,
                 )
             finally:
                 flush_found_batch()

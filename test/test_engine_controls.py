@@ -65,7 +65,7 @@ class TestEngineControls(unittest.TestCase):
 
     def test_pause_and_resume(self):
         """Pausing must halt worker progress until resume() restores RUNNING."""
-        config = self._load_scenario("vt2_dostupnost.json")
+        config = self._load_scenario("o4v_ctyri_tydny.json")
         config.worker_count = 2
         config.search_mode = MODE_UNLIMITED
 
@@ -107,7 +107,7 @@ class TestEngineControls(unittest.TestCase):
 
     def test_restart_with_updated_config(self):
         """restart(new_config) must cancel the old run and complete using the new config."""
-        long_config = self._load_scenario("vt2_dostupnost.json")
+        long_config = self._load_scenario("o4v_ctyri_tydny.json")
         long_config.worker_count = 2
         long_config.search_mode = MODE_UNLIMITED
 
@@ -139,7 +139,7 @@ class TestEngineControls(unittest.TestCase):
 
     def test_mode_timeout(self):
         """MODE_TIMEOUT must stop execution near timeout_seconds and transition to TIMEOUT."""
-        config = self._load_scenario("vt2_dostupnost.json")
+        config = self._load_scenario("o4v_ctyri_tydny.json")
         config.worker_count = 2
         config.search_mode = MODE_TIMEOUT
         config.timeout_seconds = 1.0
@@ -165,7 +165,7 @@ class TestEngineControls(unittest.TestCase):
 
     def test_shutdown_immediately_leaves_zero_alive_workers(self):
         """shutdown_immediately() must terminate all spawned worker processes cleanly."""
-        config = self._load_scenario("vt2_dostupnost.json")
+        config = self._load_scenario("o4v_ctyri_tydny.json")
         config.worker_count = 4
         config.search_mode = MODE_UNLIMITED
 

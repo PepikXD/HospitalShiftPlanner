@@ -312,6 +312,20 @@ class TestScenarios(unittest.TestCase):
             self.assertGreaterEqual(res.get_total_shifts("David"), 2)
             self.assertLessEqual(res.get_total_shifts("Eva"), 3)
 
+        # Full 7-day VT2 UNLIMITED must complete quickly and match exact 4,066,278 count.
+        started = time.monotonic()
+        status_full, results_full = self._run_engine_until_done(full_config, timeout_seconds=5.0)
+        elapsed_full = time.monotonic() - started
+        single_full_count, _ = solve_single_process(full_config)
+        self.assertLess(elapsed_full, 5.0, "VT2 UNLIMITED trval příliš dlouho: " + str(elapsed_full))
+        self.assertEqual(status_full.state, "FINISHED")
+        self.assertEqual(single_full_count, 4066278)
+        self.assertEqual(status_full.found_count, 4066278)
+        self.assertEqual(len(results_full), 200)
+        self.assertEqual(len(set(self._schedule_signature(r) for r in results_full)), 200)
+        for res in results_full:
+            self._assert_valid_schedule(full_config, res)
+
     def test_vu3_qualifications_and_pair_rules(self):
         """VU3 must return 10 distinct schedules satisfying every surgery/pair/availability rule."""
         config = self._load_scenario("vu3_chirurgie.json")

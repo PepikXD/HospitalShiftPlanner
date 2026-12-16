@@ -98,10 +98,10 @@ class RuleValidator:
         self.has_any_max_week = any(val is not None for val in self.max_week)
         self.min_total_indices = [d for d in range(self.num_doctors) if self.min_total[d] > 0]
         self.max_total_indices = [d for d in range(self.num_doctors) if self.max_total[d] is not None]
-        self.has_any_consec_limits = any(
-            self.max_consec_days[d] is not None or self.max_consec_nights[d] is not None
-            for d in range(self.num_doctors)
-        )
+        self.max_week_indices = [d for d in range(self.num_doctors) if self.max_week[d] is not None]
+        self.consec_days_indices = [d for d in range(self.num_doctors) if self.max_consec_days[d] is not None]
+        self.consec_nights_indices = [d for d in range(self.num_doctors) if self.max_consec_nights[d] is not None]
+        self.has_any_consec_limits = bool(self.consec_days_indices or self.consec_nights_indices)
         self.has_any_preferences = False
 
         self.slot_days = []
@@ -111,6 +111,9 @@ class RuleValidator:
         self.slot_avail_flag = []
         self.slot_combos = []
         self.combo_pref_scores = []
+        self.slot_combo_masks = []
+        self.slot_combo_prefs = []
+        self.slot_all_avail_mask = []
 
         for slot_idx in range(self.total_slots):
             day = slot_idx // 2
@@ -137,7 +140,22 @@ class RuleValidator:
             self.slot_combos.append(combos)
             self.combo_pref_scores.append(pref_map)
 
+            masks = []
+            prefs = []
+            all_mask = 0
+            for combo in combos:
+                m = 0
+                for d in combo:
+                    m |= (1 << d)
+                masks.append(m)
+                prefs.append(pref_map.get(combo, 0))
+                all_mask |= m
+            self.slot_combo_masks.append(masks)
+            self.slot_combo_prefs.append(prefs)
+            self.slot_all_avail_mask.append(all_mask)
+
         self._build_capacity_tables()
+        self._build_fast_solver_tables()
 
     def _resolve_doctor_index(self, name):
         """Najde index lékaře podle jména, případně None pokud neexistuje."""
@@ -351,6 +369,80 @@ class RuleValidator:
                 if self.max_total[d] is None:
                     total_uncapped += self.rem_total_avail_after_day[d][day]
             self.uncapped_rem_avail_sum[day] = total_uncapped
+
+    def _build_fast_solver_tables(self):
+        """Předpočítá bitové masky a horní odhady zbývajících směn pro rychlý řešič a memoizaci."""
+        self.base_exhausted_total_mask = 0
+        for d in self.max_total_indices:
+            if self.max_total[d] <= 0:
+                self.base_exhausted_total_mask |= (1 << d)
+
+        self.base_exhausted_week_mask = 0
+        for d in self.max_week_indices:
+            if self.max_week[d] <= 0:
+                self.base_exhausted_week_mask |= (1 << d)
+
+        self.always_forbidden_day_mask = 0
+        for d in self.consec_days_indices:
+            if self.max_consec_days[d] <= 0:
+                self.always_forbidden_day_mask |= (1 << d)
+
+        self.always_forbidden_night_mask = self.always_forbidden_day_mask
+        for d in self.consec_nights_indices:
+            if self.max_consec_nights[d] <= 0:
+                self.always_forbidden_night_mask |= (1 << d)
+
+        self.consec_days_mask = 0
+        for d in self.consec_days_indices:
+            self.consec_days_mask |= (1 << d)
+
+        self.canon_total_docs = tuple(
+            d for d in range(self.num_doctors)
+            if self.min_total[d] > 0 or self.max_total[d] is not None
+        )
+        self.canon_full_week_tot_docs = tuple(
+            d for d in range(self.num_doctors)
+            if self.min_week[d] > 0 or self.max_week[d] is not None
+        )
+        self.canon_week_day_docs = tuple(d for d in range(self.num_doctors) if self.min_day_week[d] > 0)
+        self.canon_week_night_docs = tuple(d for d in range(self.num_doctors) if self.min_night_week[d] > 0)
+
+        self.rem_max_shifts_from_slot = []
+        self.rem_max_week_shifts_from_slot = []
+        for d in range(self.num_doctors):
+            rem_tot = [0] * (self.total_slots + 1)
+            rem_wk = [0] * (self.total_slots + 1)
+            tot_acc = 0
+            wk_acc = 0
+            bit_d = 1 << d
+            for day in range(self.days_count - 1, -1, -1):
+                w = day // 7
+                if day == self.week_end_day[w]:
+                    wk_acc = 0
+                can_night = 1 if (self.slot_all_avail_mask[2 * day + 1] & bit_d) else 0
+                can_day = 1 if (self.slot_all_avail_mask[2 * day] & bit_d) else 0
+                rem_tot[2 * day + 1] = tot_acc + can_night
+                rem_wk[2 * day + 1] = wk_acc + can_night
+                if self.max_one_shift_per_day:
+                    day_add = 1 if (can_day or can_night) else 0
+                else:
+                    day_add = can_day + can_night
+                tot_acc += day_add
+                wk_acc += day_add
+                rem_tot[2 * day] = tot_acc
+                rem_wk[2 * day] = wk_acc
+            self.rem_max_shifts_from_slot.append(rem_tot)
+            self.rem_max_week_shifts_from_slot.append(rem_wk)
+
+        self.slot_relevant_trans_mask = []
+        for slot_idx in range(self.total_slots):
+            if self.slot_is_night[slot_idx]:
+                mask = self.consec_days_mask
+                if self.max_one_shift_per_day:
+                    mask |= self.slot_all_avail_mask[slot_idx]
+            else:
+                mask = self.slot_all_avail_mask[slot_idx] if self.forbid_day_after_night else 0
+            self.slot_relevant_trans_mask.append(mask)
 
     def has_empty_slot(self):
         """Vrátí True, pokud alespoň jeden slot nemá žádnou přípustnou kombinaci lékařů."""
@@ -803,7 +895,9 @@ class RuleValidator:
             if sum_need_total > rem_seats_total:
                 return False
 
-            if self.max_total_indices or self.uncapped_rem_avail_sum[day] < rem_seats_total:
+            if self.uncapped_rem_avail_sum[day] < rem_seats_total:
+                if not self.max_total_indices:
+                    return False
                 sum_rem_cap = self.uncapped_rem_avail_sum[day]
                 for d in self.max_total_indices:
                     rem_t = self.max_total[d] - total_shifts[d]
@@ -1035,8 +1129,189 @@ class RuleValidator:
             doctor_counts=doctor_counts,
         )
 
-    def solve_from_prefix(self, prefix_slots, next_slot, on_solution, on_node_visited=None):
-        """Spustí DFS z daného prefixu a vrátí počet prohledaných větví v podstromu."""
+    def _build_canon_key(self, state, slot_idx, day, is_night, w, worked_today_mask, prev_night_mask):
+        """Vytvoří kanonický klíč stavu zaručující totožnou množinu validních dokončení."""
+        total_shifts = state.total_shifts
+        min_total = self.min_total
+        max_total = self.max_total
+        rem_max_tot = self.rem_max_shifts_from_slot
+
+        if self.canon_total_docs:
+            tot_parts = []
+            for d in self.canon_total_docs:
+                ts = total_shifts[d]
+                mt = min_total[d]
+                mx = max_total[d]
+                if mx is None:
+                    tot_parts.append(ts if ts < mt else mt)
+                elif ts >= mt and (mx - ts) >= rem_max_tot[d][slot_idx]:
+                    tot_parts.append(-1)
+                else:
+                    tot_parts.append(ts)
+            tot_key = tuple(tot_parts)
+        else:
+            tot_key = None
+
+        if self.has_any_max_week or (self.week_is_full[w] and self.has_any_week_mins):
+            week_shifts_w = state.week_shifts[w]
+            min_week = self.min_week
+            max_week = self.max_week
+            rem_max_wk = self.rem_max_week_shifts_from_slot
+            is_full_w = self.week_is_full[w]
+
+            if is_full_w:
+                wt_parts = []
+                for d in self.canon_full_week_tot_docs:
+                    ws = week_shifts_w[d]
+                    mw = min_week[d]
+                    mxw = max_week[d]
+                    if mxw is None:
+                        wt_parts.append(ws if ws < mw else mw)
+                    elif ws >= mw and (mxw - ws) >= rem_max_wk[d][slot_idx]:
+                        wt_parts.append(-1)
+                    else:
+                        wt_parts.append(ws)
+                wt_key = tuple(wt_parts) if wt_parts else None
+
+                if self.canon_week_day_docs:
+                    week_day_w = state.week_day_shifts[w]
+                    min_dw = self.min_day_week
+                    wd_key = tuple(
+                        week_day_w[d] if week_day_w[d] < min_dw[d] else min_dw[d]
+                        for d in self.canon_week_day_docs
+                    )
+                else:
+                    wd_key = None
+
+                if self.canon_week_night_docs:
+                    week_night_w = state.week_night_shifts[w]
+                    min_nw = self.min_night_week
+                    wn_key = tuple(
+                        week_night_w[d] if week_night_w[d] < min_nw[d] else min_nw[d]
+                        for d in self.canon_week_night_docs
+                    )
+                else:
+                    wn_key = None
+
+                wk_key = (wt_key, wd_key, wn_key)
+            else:
+                wt_parts = []
+                for d in self.max_week_indices:
+                    ws = week_shifts_w[d]
+                    mxw = max_week[d]
+                    if (mxw - ws) >= rem_max_wk[d][slot_idx]:
+                        wt_parts.append(-1)
+                    else:
+                        wt_parts.append(ws)
+                wk_key = tuple(wt_parts) if wt_parts else None
+        else:
+            wk_key = None
+
+        rel_mask = self.slot_relevant_trans_mask[slot_idx]
+        if is_night:
+            trans_bits = worked_today_mask & rel_mask
+        else:
+            trans_bits = prev_night_mask & rel_mask
+
+        if self.has_any_consec_limits:
+            last_worked = state.last_worked_day
+            consec_days = state.consec_days
+            last_night = state.last_night_day
+            consec_nights = state.consec_nights
+            if is_night:
+                cd_key = tuple(
+                    consec_days[d] if last_worked[d] >= day - 1 else 0
+                    for d in self.consec_days_indices
+                ) if self.consec_days_indices else None
+            else:
+                cd_key = tuple(
+                    consec_days[d] if last_worked[d] == day - 1 else 0
+                    for d in self.consec_days_indices
+                ) if self.consec_days_indices else None
+            cn_key = tuple(
+                consec_nights[d] if last_night[d] == day - 1 else 0
+                for d in self.consec_nights_indices
+            ) if self.consec_nights_indices else None
+            return (slot_idx, trans_bits, tot_key, wk_key, cd_key, cn_key)
+
+        return (slot_idx, trans_bits, tot_key, wk_key)
+
+    def _count_last_slot_directly(
+        self,
+        state,
+        slot_idx,
+        day,
+        is_night,
+        w,
+        forbidden_mask,
+    ):
+        """Spočítá validní obsazení posledního slotu přímo bez rekurze a alokací."""
+        total_shifts = state.total_shifts
+        must_mask = 0
+
+        for d in self.min_total_indices:
+            need = self.min_total[d] - total_shifts[d]
+            if need > 0:
+                if need > 1:
+                    return 0
+                must_mask |= (1 << d)
+
+        if self.week_is_full[w] and self.has_any_week_mins:
+            week_shifts_w = state.week_shifts[w]
+            for d in self.canon_full_week_tot_docs:
+                need_w = self.min_week[d] - week_shifts_w[d]
+                if need_w > 0:
+                    if need_w > 1:
+                        return 0
+                    must_mask |= (1 << d)
+
+            if is_night:
+                week_night_w = state.week_night_shifts[w]
+                for d in self.canon_week_night_docs:
+                    need_n = self.min_night_week[d] - week_night_w[d]
+                    if need_n > 0:
+                        if need_n > 1:
+                            return 0
+                        must_mask |= (1 << d)
+            else:
+                week_day_w = state.week_day_shifts[w]
+                for d in self.canon_week_day_docs:
+                    need_d = self.min_day_week[d] - week_day_w[d]
+                    if need_d > 0:
+                        if need_d > 1:
+                            return 0
+                        must_mask |= (1 << d)
+
+        if must_mask & forbidden_mask:
+            return 0
+
+        req = self.slot_required[slot_idx]
+        if must_mask.bit_count() > req:
+            return 0
+
+        if req == 1:
+            valid_mask = self.slot_all_avail_mask[slot_idx] & ~forbidden_mask
+            if must_mask:
+                return 1 if (valid_mask & must_mask) else 0
+            return valid_mask.bit_count()
+
+        cnt = 0
+        for cm in self.slot_combo_masks[slot_idx]:
+            if not (cm & forbidden_mask) and (cm & must_mask) == must_mask:
+                cnt += 1
+        return cnt
+
+    def solve_from_prefix(
+        self,
+        prefix_slots,
+        next_slot,
+        on_solution,
+        on_node_visited=None,
+        on_batch_found=None,
+        is_counting_only=None,
+        memo=None,
+    ):
+        """Spustí optimalizované DFS s bitovými maskami a memoizací podstromů."""
         if self.has_structural_impossibility():
             return 0
 
@@ -1052,49 +1327,59 @@ class RuleValidator:
             if not self.can_finish_from(state, slot_idx):
                 return state.explored_count
 
-        self._dfs_search(state, next_slot, on_solution, on_node_visited)
-        return state.explored_count
-
-    def _dfs_search(self, state, slot_idx, on_solution, on_node_visited):
-        """Rekurzivní backtracking po slotech; vrací False pro okamžité ukončení."""
-        state.explored_count += 1
-        if on_node_visited is not None and (state.explored_count & 511) == 0:
-            if not on_node_visited(state.explored_count):
-                return False
-
-        if slot_idx == self.total_slots:
+        if next_slot == self.total_slots:
+            state.explored_count += 1
+            if on_node_visited is not None:
+                on_node_visited(state.explored_count)
             if self.is_complete_state_valid(state):
-                keep_going = on_solution(state)
-                return bool(keep_going)
-            return True
+                on_solution(state)
+            return state.explored_count
 
-        if self.use_smart_ordering:
-            candidates = self.get_candidate_combos(state, slot_idx)
-            for combo in candidates:
-                saved = self.apply_combo(state, slot_idx, combo)
-                keep_going = True
-                if self.can_finish_from(state, slot_idx):
-                    keep_going = self._dfs_search(state, slot_idx + 1, on_solution, on_node_visited)
-                self.undo_combo(state, slot_idx, combo, saved)
-                if not keep_going:
-                    return False
-            return True
+        start_day = self.slot_days[next_slot]
+        start_week = self.slot_weeks[next_slot]
 
-        return self._dfs_unlimited_slot(state, slot_idx, on_solution, on_node_visited)
+        exhausted_total_mask = self.base_exhausted_total_mask
+        for d in self.max_total_indices:
+            if state.total_shifts[d] >= self.max_total[d]:
+                exhausted_total_mask |= (1 << d)
 
-    def _dfs_unlimited_slot(self, state, slot_idx, on_solution, on_node_visited):
-        """Rychlý krok rekurze pro vyčerpávající režim UNLIMITED bez zbytečných alokací."""
-        combos = self.slot_combos[slot_idx]
-        day = self.slot_days[slot_idx]
-        is_night = self.slot_is_night[slot_idx]
-        w = self.slot_weeks[slot_idx]
+        exhausted_week_mask = self.base_exhausted_week_mask
+        week_shifts_start = state.week_shifts[start_week]
+        for d in self.max_week_indices:
+            if week_shifts_start[d] >= self.max_week[d]:
+                exhausted_week_mask |= (1 << d)
+
+        worked_today_mask = 0
+        if self.slot_is_night[next_slot]:
+            for d in range(self.num_doctors):
+                if state.last_worked_day[d] == start_day:
+                    worked_today_mask |= (1 << d)
+
+        prev_night_mask = 0
+        for d in range(self.num_doctors):
+            if state.last_night_day[d] == start_day - 1:
+                prev_night_mask |= (1 << d)
+
+        if memo is None:
+            memo = {}
+        max_memo_entries = 250000
+
+        last_slot_idx = self.total_slots - 1
+        slot_days = self.slot_days
+        slot_is_night = self.slot_is_night
+        slot_weeks = self.slot_weeks
+        slot_combos = self.slot_combos
+        slot_combo_masks = self.slot_combo_masks
+        slot_combo_prefs = self.slot_combo_prefs
 
         last_worked = state.last_worked_day
         consec_days = state.consec_days
         last_night = state.last_night_day
         consec_nights = state.consec_nights
         total_shifts = state.total_shifts
-        week_shifts_w = state.week_shifts[w]
+        week_shifts = state.week_shifts
+        week_day_shifts = state.week_day_shifts
+        week_night_shifts = state.week_night_shifts
         slot_assignments = state.slot_assignments
 
         max_one = self.max_one_shift_per_day
@@ -1103,135 +1388,235 @@ class RuleValidator:
         max_week = self.max_week
         max_cd_arr = self.max_consec_days
         max_cn_arr = self.max_consec_nights
+        consec_days_indices = self.consec_days_indices
+        consec_nights_indices = self.consec_nights_indices
+        always_forbid_day = self.always_forbidden_day_mask
+        always_forbid_night = self.always_forbidden_night_mask
+        base_exh_week = self.base_exhausted_week_mask
+        use_smart = self.use_smart_ordering
+        has_prefs = self.has_any_preferences
+        has_consec = self.has_any_consec_limits
 
-        # Speciální rychlá větev pro směny s jedním lékařem (bez alokace undo seznamu).
-        if len(combos) > 0 and len(combos[0]) == 1:
-            shift_type_arr = state.week_night_shifts[w] if is_night else state.week_day_shifts[w]
-            pref_map = self.combo_pref_scores[slot_idx] if self.has_any_preferences else None
+        def dfs(slot_idx, wt_mask, pn_mask, exh_tot_mask, exh_wk_mask):
+            state.explored_count += 1
+            if on_node_visited is not None and (state.explored_count == 1 or (state.explored_count & 4095) == 0):
+                if not on_node_visited(state.explored_count):
+                    return (False, 0)
 
-            for combo in combos:
-                d = combo[0]
-                if is_night:
-                    if max_one and last_worked[d] == day:
+            counting = bool(is_counting_only()) if is_counting_only is not None else False
+            canon_key = self._build_canon_key(state, slot_idx, slot_days[slot_idx], slot_is_night[slot_idx], slot_weeks[slot_idx], wt_mask, pn_mask)
+            cached = memo.get(canon_key)
+            if cached == 0:
+                return (True, 0)
+            if cached is not None and counting:
+                if on_batch_found is not None:
+                    if not on_batch_found(cached):
+                        return (False, cached)
+                return (True, cached)
+
+            day = slot_days[slot_idx]
+            is_night = slot_is_night[slot_idx]
+            w = slot_weeks[slot_idx]
+
+            if is_night:
+                forb_mask = exh_tot_mask | exh_wk_mask | always_forbid_night
+                if max_one:
+                    forb_mask |= wt_mask
+                if has_consec:
+                    for d in consec_days_indices:
+                        if last_worked[d] == day - 1 and consec_days[d] >= max_cd_arr[d]:
+                            forb_mask |= (1 << d)
+                    for d in consec_nights_indices:
+                        if last_night[d] == day - 1 and consec_nights[d] >= max_cn_arr[d]:
+                            forb_mask |= (1 << d)
+            else:
+                forb_mask = exh_tot_mask | exh_wk_mask | always_forbid_day
+                if forbid_dan:
+                    forb_mask |= pn_mask
+                if has_consec:
+                    for d in consec_days_indices:
+                        if last_worked[d] == day - 1 and consec_days[d] >= max_cd_arr[d]:
+                            forb_mask |= (1 << d)
+
+            if counting and slot_idx == last_slot_idx:
+                cnt = self._count_last_slot_directly(state, slot_idx, day, is_night, w, forb_mask)
+                if len(memo) < max_memo_entries:
+                    memo[canon_key] = cnt
+                if cnt > 0 and on_batch_found is not None:
+                    if not on_batch_found(cnt):
+                        return (False, cnt)
+                return (True, cnt)
+
+            combos = slot_combos[slot_idx]
+            masks = slot_combo_masks[slot_idx]
+            prefs = slot_combo_prefs[slot_idx]
+
+            if use_smart and not counting:
+                scored_indices = []
+                for idx, cm in enumerate(masks):
+                    if not (cm & forb_mask):
+                        scored_indices.append((self._score_combo(state, slot_idx, combos[idx]), idx))
+                scored_indices.sort(key=lambda pair: pair[0], reverse=True)
+                iter_indices = [pair[1] for pair in scored_indices]
+            else:
+                iter_indices = None
+
+            week_shifts_w = week_shifts[w]
+            shift_type_arr = week_night_shifts[w] if is_night else week_day_shifts[w]
+            is_last_slot = (slot_idx == last_slot_idx)
+            next_slot_idx = slot_idx + 1
+            next_is_same_week = (not is_last_slot) and (slot_weeks[next_slot_idx] == w)
+
+            subtree_total = 0
+            keep_going = True
+
+            # Rychlá větev pro směny s jedním lékařem bez zbytečných alokací.
+            if iter_indices is None and len(combos) > 0 and len(combos[0]) == 1:
+                for idx, cm in enumerate(masks):
+                    if cm & forb_mask:
                         continue
-                    max_cn = max_cn_arr[d]
-                    if max_cn is not None:
-                        n_streak = (consec_nights[d] + 1) if last_night[d] == day - 1 else 1
-                        if n_streak > max_cn:
-                            continue
-                    max_cd = max_cd_arr[d]
-                    if max_cd is not None and last_worked[d] != day:
-                        d_streak = (consec_days[d] + 1) if last_worked[d] == day - 1 else 1
-                        if d_streak > max_cd:
-                            continue
-                else:
-                    if forbid_dan and last_night[d] == day - 1:
-                        continue
-                    max_cd = max_cd_arr[d]
-                    if max_cd is not None:
-                        d_streak = (consec_days[d] + 1) if last_worked[d] == day - 1 else 1
-                        if d_streak > max_cd:
-                            continue
+                    combo = combos[idx]
+                    d = combo[0]
+                    prev_ld = last_worked[d]
+                    prev_cd = consec_days[d]
+                    prev_ln = last_night[d]
+                    prev_cn = consec_nights[d]
 
-                max_t = max_total[d]
-                if max_t is not None and total_shifts[d] + 1 > max_t:
-                    continue
-                max_w = max_week[d]
-                if max_w is not None and week_shifts_w[d] + 1 > max_w:
-                    continue
+                    slot_assignments[slot_idx] = combo
+                    new_ts = total_shifts[d] + 1
+                    total_shifts[d] = new_ts
+                    new_ws = week_shifts_w[d] + 1
+                    week_shifts_w[d] = new_ws
+                    shift_type_arr[d] += 1
+                    if has_prefs:
+                        state.pref_score += prefs[idx]
 
-                prev_ld = last_worked[d]
-                prev_cd = consec_days[d]
-                prev_ln = last_night[d]
-                prev_cn = consec_nights[d]
+                    new_exh_tot = exh_tot_mask | cm if (max_total[d] is not None and new_ts >= max_total[d]) else exh_tot_mask
+                    new_exh_wk = exh_wk_mask | cm if (max_week[d] is not None and new_ws >= max_week[d]) else exh_wk_mask
 
-                slot_assignments[slot_idx] = combo
-                total_shifts[d] += 1
-                week_shifts_w[d] += 1
-                shift_type_arr[d] += 1
-                if pref_map is not None:
-                    state.pref_score += pref_map.get(combo, 0)
-
-                if is_night:
-                    consec_nights[d] = (prev_cn + 1) if prev_ln == day - 1 else 1
-                    last_night[d] = day
-                    if prev_ld != day:
+                    if is_night:
+                        consec_nights[d] = (prev_cn + 1) if prev_ln == day - 1 else 1
+                        last_night[d] = day
+                        if prev_ld != day:
+                            consec_days[d] = (prev_cd + 1) if prev_ld == day - 1 else 1
+                            last_worked[d] = day
+                    else:
                         consec_days[d] = (prev_cd + 1) if prev_ld == day - 1 else 1
                         last_worked[d] = day
-                else:
-                    consec_days[d] = (prev_cd + 1) if prev_ld == day - 1 else 1
-                    last_worked[d] = day
 
-                keep_going = True
-                if self.can_finish_from(state, slot_idx):
-                    keep_going = self._dfs_search(state, slot_idx + 1, on_solution, on_node_visited)
+                    if self.can_finish_from(state, slot_idx):
+                        if is_last_slot:
+                            keep_going = bool(on_solution(state))
+                            subtree_total += 1
+                        else:
+                            if is_night:
+                                next_wt = 0
+                                next_pn = cm
+                                next_ew = new_exh_wk if next_is_same_week else base_exh_week
+                            else:
+                                next_wt = wt_mask | cm
+                                next_pn = pn_mask
+                                next_ew = new_exh_wk
+                            keep_going, child_cnt = dfs(next_slot_idx, next_wt, next_pn, new_exh_tot, next_ew)
+                            subtree_total += child_cnt
 
-                slot_assignments[slot_idx] = None
-                total_shifts[d] -= 1
-                week_shifts_w[d] -= 1
-                shift_type_arr[d] -= 1
-                if pref_map is not None:
-                    state.pref_score -= pref_map.get(combo, 0)
-                last_worked[d] = prev_ld
-                consec_days[d] = prev_cd
-                last_night[d] = prev_ln
-                consec_nights[d] = prev_cn
+                    slot_assignments[slot_idx] = None
+                    total_shifts[d] = new_ts - 1
+                    week_shifts_w[d] = new_ws - 1
+                    shift_type_arr[d] -= 1
+                    if has_prefs:
+                        state.pref_score -= prefs[idx]
+                    last_worked[d] = prev_ld
+                    consec_days[d] = prev_cd
+                    last_night[d] = prev_ln
+                    consec_nights[d] = prev_cn
 
-                if not keep_going:
-                    return False
-            return True
-
-        for combo in combos:
-            combo_ok = True
-            for d in combo:
-                if is_night:
-                    if max_one and last_worked[d] == day:
-                        combo_ok = False
+                    if not keep_going:
                         break
-                    max_cn = max_cn_arr[d]
-                    if max_cn is not None:
-                        n_streak = (consec_nights[d] + 1) if last_night[d] == day - 1 else 1
-                        if n_streak > max_cn:
-                            combo_ok = False
-                            break
-                    max_cd = max_cd_arr[d]
-                    if max_cd is not None and last_worked[d] != day:
-                        d_streak = (consec_days[d] + 1) if last_worked[d] == day - 1 else 1
-                        if d_streak > max_cd:
-                            combo_ok = False
-                            break
+            else:
+                if iter_indices is not None:
+                    indices_iterable = iter_indices
                 else:
-                    if forbid_dan and last_night[d] == day - 1:
-                        combo_ok = False
+                    indices_iterable = range(len(masks))
+
+                for idx in indices_iterable:
+                    cm = masks[idx]
+                    if iter_indices is None and (cm & forb_mask):
+                        continue
+                    combo = combos[idx]
+
+                    slot_assignments[slot_idx] = combo
+                    if has_prefs:
+                        state.pref_score += prefs[idx]
+
+                    saved_prev = []
+                    new_exh_tot = exh_tot_mask
+                    new_exh_wk = exh_wk_mask
+                    for d in combo:
+                        prev_ld = last_worked[d]
+                        prev_cd = consec_days[d]
+                        prev_ln = last_night[d]
+                        prev_cn = consec_nights[d]
+                        saved_prev.append((d, prev_ld, prev_cd, prev_ln, prev_cn))
+
+                        new_ts = total_shifts[d] + 1
+                        total_shifts[d] = new_ts
+                        new_ws = week_shifts_w[d] + 1
+                        week_shifts_w[d] = new_ws
+                        shift_type_arr[d] += 1
+
+                        if max_total[d] is not None and new_ts >= max_total[d]:
+                            new_exh_tot |= (1 << d)
+                        if max_week[d] is not None and new_ws >= max_week[d]:
+                            new_exh_wk |= (1 << d)
+
+                        if is_night:
+                            consec_nights[d] = (prev_cn + 1) if prev_ln == day - 1 else 1
+                            last_night[d] = day
+                            if prev_ld != day:
+                                consec_days[d] = (prev_cd + 1) if prev_ld == day - 1 else 1
+                                last_worked[d] = day
+                        else:
+                            consec_days[d] = (prev_cd + 1) if prev_ld == day - 1 else 1
+                            last_worked[d] = day
+
+                    if self.can_finish_from(state, slot_idx):
+                        if is_last_slot:
+                            keep_going = bool(on_solution(state))
+                            subtree_total += 1
+                        else:
+                            if is_night:
+                                next_wt = 0
+                                next_pn = cm
+                                next_ew = new_exh_wk if next_is_same_week else base_exh_week
+                            else:
+                                next_wt = wt_mask | cm
+                                next_pn = pn_mask
+                                next_ew = new_exh_wk
+                            keep_going, child_cnt = dfs(next_slot_idx, next_wt, next_pn, new_exh_tot, next_ew)
+                            subtree_total += child_cnt
+
+                    slot_assignments[slot_idx] = None
+                    if has_prefs:
+                        state.pref_score -= prefs[idx]
+                    for d, prev_ld, prev_cd, prev_ln, prev_cn in saved_prev:
+                        total_shifts[d] -= 1
+                        week_shifts_w[d] -= 1
+                        shift_type_arr[d] -= 1
+                        last_worked[d] = prev_ld
+                        consec_days[d] = prev_cd
+                        last_night[d] = prev_ln
+                        consec_nights[d] = prev_cn
+
+                    if not keep_going:
                         break
-                    max_cd = max_cd_arr[d]
-                    if max_cd is not None:
-                        d_streak = (consec_days[d] + 1) if last_worked[d] == day - 1 else 1
-                        if d_streak > max_cd:
-                            combo_ok = False
-                            break
 
-                max_t = max_total[d]
-                if max_t is not None and total_shifts[d] + 1 > max_t:
-                    combo_ok = False
-                    break
-                max_w = max_week[d]
-                if max_w is not None and week_shifts_w[d] + 1 > max_w:
-                    combo_ok = False
-                    break
+            if keep_going and len(memo) < max_memo_entries:
+                memo[canon_key] = subtree_total
+            return (keep_going, subtree_total)
 
-            if not combo_ok:
-                continue
-
-            saved = self.apply_combo(state, slot_idx, combo)
-            keep_going = True
-            if self.can_finish_from(state, slot_idx):
-                keep_going = self._dfs_search(state, slot_idx + 1, on_solution, on_node_visited)
-            self.undo_combo(state, slot_idx, combo, saved)
-            if not keep_going:
-                return False
-
-        return True
+        dfs(next_slot, worked_today_mask, prev_night_mask, exhausted_total_mask, exhausted_week_mask)
+        return state.explored_count
 
     def solve_single_process(self, max_stored_results=200):
         """Jednovláknově vyřeší konfiguraci a vrátí (celkem_nalezeno, vzorky_rozpisů)."""
@@ -1250,6 +1635,7 @@ class RuleValidator:
 
         found_holder = [0]
         stored_results = []
+        counting_only_holder = [False]
 
         def on_solution(state):
             if is_limit and found_holder[0] >= solution_limit:
@@ -1259,9 +1645,27 @@ class RuleValidator:
                 stored_results.append(
                     self.build_schedule_result(state.slot_assignments, state.pref_score)
                 )
+            if not is_limit and len(stored_results) >= max_to_store:
+                counting_only_holder[0] = True
             if is_limit and found_holder[0] >= solution_limit:
                 return False
             return True
 
-        self.solve_from_prefix((), 0, on_solution)
+        def on_batch_found(batch_cnt):
+            found_holder[0] += batch_cnt
+            return True
+
+        def is_counting_only():
+            return counting_only_holder[0]
+
+        if not is_limit and max_to_store == 0:
+            counting_only_holder[0] = True
+
+        self.solve_from_prefix(
+            (),
+            0,
+            on_solution,
+            on_batch_found=on_batch_found,
+            is_counting_only=is_counting_only,
+        )
         return (found_holder[0], stored_results)

@@ -43,8 +43,8 @@ class ActivityLogger:
                 counter += 1
 
     @staticmethod
-    def write_event(log_path, log_lock, event_type, actor, details=None):
-        """Append one JSONL event record safely under lock, flushing and fsyncing to disk."""
+    def write_event(log_path, log_lock, event_type, actor, details=None, sync=True):
+        """Append one JSONL event record safely under lock, flushing and optionally fsyncing to disk."""
         if not log_path:
             return
 
@@ -67,7 +67,8 @@ class ActivityLogger:
             with open(log_path, "a", encoding="utf-8") as log_file:
                 log_file.write(line)
                 log_file.flush()
-                os.fsync(log_file.fileno())
+                if sync:
+                    os.fsync(log_file.fileno())
         finally:
             if log_lock is not None:
                 log_lock.release()
